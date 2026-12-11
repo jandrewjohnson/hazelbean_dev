@@ -26,10 +26,14 @@ L.setLevel(logging.INFO)
 initial_logging_level = L.getEffectiveLevel()
 
 # get_path's possible_dirs list holds plain directory strings plus a few sentinels for
-# roots that need more than a path join. 'input_bucket_name' is the long-standing one
-# (the cloud bucket); this marks a read-only shared data root, whose path follows the
-# prefix. Not a valid path prefix on any platform, so it can never collide with a dir.
+# roots that need more than a path join. BASE_DATA_STORE_SENTINEL is the base data store
+# (Cloudflare R2, served at https://data.teemlabs.org), the last root searched; until
+# 2026-12-03 its place was held by 'input_bucket_name', the Google Cloud bucket, which
+# get_path no longer reads. SHARED_ROOT_SENTINEL_PREFIX marks a read-only shared data
+# root, whose path follows the prefix. Neither is a valid path on any platform, so
+# neither can collide with a dir.
 SHARED_ROOT_SENTINEL_PREFIX = 'shared_data_root::'
+BASE_DATA_STORE_SENTINEL = 'base_data_store::'
 
 # module level get_path. Usually you want to use the project_level version
 def get_path(relative_path, *join_path_args, possible_dirs='default', prepend_possible_dirs=None, create_shortcut=False, download_destination_dir=None, strip_relative_paths_for_output=False, leave_ref_path_if_fail=False, verbose=False):
@@ -422,7 +426,7 @@ class ProjectFlow(object):
 
         # Read-only roots that mirror base_data's ref_path layout: a mounted lab drive
         # (Google Drive for Desktop, Dropbox), a group scratch dir, an external disk.
-        # get_path searches them after base_data_dir and before the cloud bucket, and
+        # get_path searches them after base_data_dir and before the base data store, and
         # copies any hit into base_data_dir so later runs resolve locally.
         #
         # Configured per machine, because the mount path is a property of the machine
@@ -633,9 +637,9 @@ class ProjectFlow(object):
         self.output_dir = os.path.join(self.project_dir, 'output')
 
         if not getattr(self, 'data_credentials_path', None):
-            self.data_credentials_path = None # If you want to use a different bucket than the default, provide the credentials here. Otherwise uses default public data 'gtap_invest_seals_2023_04_21'.
+            self.data_credentials_path = None # No longer read by get_path (since 2026-12-03 it downloads from the base data store, https://data.teemlabs.org, not from Google Cloud). Kept because run files still set it.
         if not getattr(self, 'input_bucket_name', None):
-            self.input_bucket_name = None # If you want to use a different bucket than the default, provide the name here. Otherwise uses default public data 'gtap_invest_seals_2023_04_21'.
+            self.input_bucket_name = None # No longer read by get_path, like data_credentials_path above. Kept because run files still set it.
 
         self._project_dirs_materialized = False
 
@@ -766,7 +770,7 @@ class ProjectFlow(object):
         A shared root is opportunistic by design: it is a mounted lab drive or group
         scratch dir that some machines have and others cannot. Google Drive for Desktop
         has no Linux client at all, so an absent root is the NORMAL state on the cluster,
-        not an error — get_path skips it and falls through to the cloud bucket.
+        not an error — get_path skips it and falls through to the base data store.
 
         Cached because get_path is called thousands of times per run inside parallel
         iterators, and each check may hit a network filesystem.
@@ -866,8 +870,6 @@ class ProjectFlow(object):
             else:
                 raise NameError('You gave both extra dirs i relative_path and join_path_args')
         
-        default_bucket = 'gtap_invest_seals_2023_04_21'
-
         # # For convenience, p.get_path will assume that any list of strings should be joined to gether to make the relative path
         # if len(join_path_args) > 0:
         #     hb.debug("Joining relative paths from args list.")
@@ -901,8 +903,8 @@ class ProjectFlow(object):
         #     possible_dirs.insert(0, to_insert)
 
         # Shared data roots (a mounted lab drive, a group scratch dir) go after the local
-        # dirs and before the cloud bucket: local disk is fastest, a mount is free but
-        # slower, the bucket is slowest and costs egress. They are marked with a sentinel
+        # dirs and before the base data store: local disk is fastest, a mount is free but
+        # slower, a download is slowest. They are marked with a sentinel
         # rather than added as plain dirs because a hit must be COPIED to base_data and the
         # local path returned -- handing GDAL a path on a streaming filesystem is the thing
         # this tier exists to avoid. No roots configured means nothing is appended and the
@@ -910,17 +912,13 @@ class ProjectFlow(object):
         for shared_root in getattr(self, 'shared_data_dirs', []):
             possible_dirs.append(SHARED_ROOT_SENTINEL_PREFIX + shared_root)
 
-        if not hasattr(self, 'input_bucket_name'):
-            self.input_bucket_name = default_bucket
-        if not hasattr(self, 'data_credentials_path'):
-            self.data_credentials_path = None
-        
-        if self.input_bucket_name is None:
-            self.input_bucket_name = default_bucket
-            
-        if hasattr(self, 'input_bucket_name'):
-            possible_dirs.append('input_bucket_name')
-                
+        # The base data store (Cloudflare R2, https://data.teemlabs.org) is the last root:
+        # a ref_path found nowhere on this machine is downloaded from the latest release
+        # into base_data_dir, its bytes checked against the catalogue, and the local
+        # path returned, so every later run resolves locally. The Google Cloud bucket
+        # that held this place until 2026-12-03 is no longer read.
+        possible_dirs.append(BASE_DATA_STORE_SENTINEL)
+
         if prepend_possible_dirs is not None:
             if type(prepend_possible_dirs) is str:
                 prepend_possible_dirs = [prepend_possible_dirs]
@@ -937,47 +935,11 @@ class ProjectFlow(object):
                 else:
                     destination_file_name = os.path.join(download_destination_dir, relative_path)
                 
-                if possible_dir == 'input_bucket_name':
-                    source_blob_name =  relative_path.replace('\\', '/')
-
-                    if verbose:
-                            hb.log('p.get_path looking online at: ' + str(self.input_bucket_name) + ' ' + str(source_blob_name) + ' ' + str(self.data_credentials_path) + ' ' + str(destination_file_name))
-
-                    if hasattr(self, 'data_credentials_path') and cloud_utils.is_internet_available(1):
-                        if self.data_credentials_path is not None:
-                            try: # If the file is in the cload, download it.
-                                if verbose:
-                                    hb.log('Downloading ' + str(source_blob_name) + ' from ' + str(self.input_bucket_name) + ' to ' + str(destination_file_name) + ' in ' + str(self.cur_dir))
-                                cloud_utils.download_google_cloud_blob(self.input_bucket_name, source_blob_name, self.data_credentials_path, destination_file_name, chunk_size=262144*5, verbose=verbose)
-                                if create_shortcut:
-                                    os_utils.create_shortcut(destination_file_name, intermediate_path_override)
-                                return path
-                            except: # If it wasn't there, assume it is a local file that needs to be created.
-                                pass 
-                        else:
-                            try:
-                                url = "https://storage.googleapis.com" + '/' + self.input_bucket_name + '/' + source_blob_name
-                                cloud_utils.download_google_cloud_blob(self.input_bucket_name, source_blob_name, self.data_credentials_path, destination_file_name, chunk_size=262144*5, verbose=verbose)
-                                if create_shortcut:
-                                    os_utils.create_shortcut(destination_file_name, intermediate_path_override)                            
-                                
-                                return path
-                            except:  # If it wasn't there, assume it is a local file that needs to be created.
-                                pass 
-                    else:
-                        if cloud_utils.is_internet_available(1):
-                            self.data_credentials_path = None
-                            try:
-                                url = "https://storage.googleapis.com" + '/' + self.input_bucket_name + '/' + source_blob_name
-                                cloud_utils.download_google_cloud_blob(self.input_bucket_name, source_blob_name, self.data_credentials_path, destination_file_name, chunk_size=262144*5, verbose=verbose)
-                                if create_shortcut:
-                                    os_utils.create_shortcut(destination_file_name, intermediate_path_override)                            
-                                
-                                return path
-                            except:  # If it wasn't there, assume it is a local file that needs to be created.
-                                pass   
-                        else:
-                            pass
+                if possible_dir == BASE_DATA_STORE_SENTINEL:
+                    if hb.download_base_data(relative_path.replace('\\', '/'), destination_file_name, verbose=verbose):
+                        if create_shortcut:
+                            os_utils.create_shortcut(destination_file_name, intermediate_path_override)
+                        return destination_file_name
 
                 elif possible_dir.startswith(SHARED_ROOT_SENTINEL_PREFIX):
                     # A read-only root mirroring base_data's ref_path layout. Copy any hit
@@ -1029,7 +991,7 @@ class ProjectFlow(object):
         # It wasnt found anywhere, so do some final checks and then use the default
         def _not_found_message():
             searched = [i for i in possible_dirs if isinstance(i, str)
-                        and i != 'input_bucket_name'
+                        and i != BASE_DATA_STORE_SENTINEL
                         and not i.startswith(SHARED_ROOT_SENTINEL_PREFIX)]
             lines = ['get_path could not resolve a ref_path.',
                      '  ref_path as given: ' + str(path_as_inputted)]
@@ -1044,8 +1006,8 @@ class ProjectFlow(object):
                     shared_root = i[len(SHARED_ROOT_SENTINEL_PREFIX):]
                     state = 'available' if self.shared_root_is_available(shared_root) else 'NOT AVAILABLE on this machine'
                     lines.append('    - shared data root (' + state + '): ' + str(shared_root))
-            if 'input_bucket_name' in possible_dirs:
-                lines.append('    - cloud bucket: ' + str(self.input_bucket_name))
+            if BASE_DATA_STORE_SENTINEL in possible_dirs:
+                lines.append('    - base data store: ' + hb.base_data_processing.URLS['public'] + ' (' + hb.describe_base_data_store_miss(relative_path.replace('\\', '/')) + ')')
             # Lands in front of someone at the moment they need it, rather than in a
             # doc they would have to know to look for.
             if not getattr(self, 'shared_data_dirs', None):
@@ -1114,8 +1076,8 @@ class ProjectFlow(object):
         # would-be path under the first root and log the assumption so a typo'd
         # ref_path leaves a diagnostic trail instead of silently producing a phantom path.
         # Drop the sentinels: what follows joins possible_dirs[0] as an actual directory,
-        # and neither the bucket nor a shared root is one.
-        possible_dirs = [i for i in possible_dirs if i is not None and i != 'input_bucket_name'
+        # and neither the store nor a shared root is one.
+        possible_dirs = [i for i in possible_dirs if i is not None and i != BASE_DATA_STORE_SENTINEL
                          and not (isinstance(i, str) and i.startswith(SHARED_ROOT_SENTINEL_PREFIX))]
         path = os.path.join(possible_dirs[0], relative_path)
         if in_skipped_task:

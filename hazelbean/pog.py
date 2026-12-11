@@ -1,4 +1,6 @@
 import os
+import shutil
+import sys
 import math
 import concurrent.futures
 from fractions import Fraction
@@ -259,7 +261,8 @@ def is_path_pog_overview_conformant(path, n_sample_rows=4, verbose=False):
     A file records no resampling method, so the rule is checked on the numbers. In each overview, a few rows spread from
     pole to pole are read and the largest-magnitude cell of each is recomputed from the level directly below it (the
     base, for the first overview) by the declared rule, so every link of the chain is sampled. Floating-point levels
-    must agree to a relative 1e-5 (float32 storage); integer levels exactly. Categorical and covariate POGs make no
+    must agree to a relative 1e-5 (float32 storage); integer levels to within 1: a level is written from unrounded sums carried
+    up from the base, and is recomputed here from the rounded level below, so each side can be half a unit from the other's. Categorical and covariate POGs make no
     exactness claim and pass."""
     meta = get_pog_metadata(path)
     variable_class = meta.get('POG_VARIABLE_CLASS')
@@ -284,7 +287,7 @@ def is_path_pog_overview_conformant(path, n_sample_rows=4, verbose=False):
             quantities, finish = _class_block_quantities(variable_class, weighting, denominator, (lon_left, finer_cell, 0.0, lat_top, 0.0, -finer_cell), step)
             expected = finish({k: np.array([[v.sum()]]) for k, v in quantities(block, 0, step).items()})[0, 0]
             scale = float(np.abs(block).max()) * (step * step if variable_class == 'extensive' else 1)
-            ok = values[col] == round(expected) if integer else math.isclose(values[col], expected, rel_tol=1e-5, abs_tol=1e-6 * scale + 1e-12)
+            ok = abs(values[col] - expected) <= 1.0 + 1e-9 if integer else math.isclose(values[col], expected, rel_tol=1e-5, abs_tol=1e-6 * scale + 1e-12)
             if not ok:
                 if verbose:
                     hb.log(f'Not conformant: overview {i} ({hb.arcseconds_to_token(cell * 3600)} arcseconds) cell ({row}, {col}) holds {values[col]}, '
@@ -813,7 +816,15 @@ def _regenerate_overviews_in_cascade(ds, method, callback=None):
     the same levels correctly, provided the chunk of source rows it reads at a time (GDAL_OVR_CHUNKYSIZE) is a multiple of
     the factor: a block straddling two chunks is otherwise aggregated from one of them alone (a wrong mode on one row in
     every 2048 of a factor-3 level, measured). Cascading reads the base once; a coarser level is read from the finer one,
-    which is what GDAL does itself when a factor is a multiple of a previous one. callback goes to the pass over the base."""
+    which is what GDAL does itself when a factor is a multiple of a previous one. callback goes to the pass over the base.
+
+    An overview band of a paletted raster reports no color table, so each pass that reads one makes GDAL warn 'Computing
+    overviews on palette index raster bands without a palette...'. A mode never reads the colors, so for the mode that
+    warning is dropped; every other message is printed as GDAL prints it."""
+    def drop_palette_warning(err_class, err_no, message):
+        if 'palette index raster bands without a palette' not in message:
+            print(f"{'Warning' if err_class == gdal.CE_Warning else 'ERROR'} {err_no}: {message}", file=sys.stderr)
+
     with gdal.config_option('GDAL_NUM_THREADS', 'ALL_CPUS'):  # GDAL computes overviews on every core only when told
         for i in range(1, ds.RasterCount + 1):
             band = ds.GetRasterBand(i)
@@ -821,8 +832,15 @@ def _regenerate_overviews_in_cascade(ds, method, callback=None):
             for k in range(band.GetOverviewCount()):
                 overview = band.GetOverview(k)
                 ratio = int(round(source.YSize / overview.YSize))
-                with gdal.config_option('GDAL_OVR_CHUNKYSIZE', str(ratio * max(1, 2048 // ratio))):
-                    gdal.RegenerateOverview(source, overview, method.upper(), callback if k == 0 else None)
+                quiet = k > 0 and method.upper() == 'MODE'
+                if quiet:
+                    gdal.PushErrorHandler(drop_palette_warning)
+                try:
+                    with gdal.config_option('GDAL_OVR_CHUNKYSIZE', str(ratio * max(1, 2048 // ratio))):
+                        gdal.RegenerateOverview(source, overview, method.upper(), callback if k == 0 else None)
+                finally:
+                    if quiet:
+                        gdal.PopErrorHandler()
                 source = overview
 
 
@@ -867,6 +885,57 @@ def _copy_to_cog(current_path, output_raster_path, overview_levels, compression,
 
     dst_ds = None
     src_ds = None
+
+
+def set_pog_metadata(pog_path, metadata, intermediate_dir=None, remove_intermediate_files=True):
+    """Add metadata items to a finished POG, keeping it a POG. Returns whether the file was rewritten.
+
+    A cloud-optimized GeoTIFF's header cannot grow in place without losing its layout, so the file is written again: a
+    copy takes the new items, and the COG driver copies that, with its overviews as they are, over pog_path. The cells,
+    overviews, statistics, nodata value and colour table are unchanged; only the header's metadata differs (and so the
+    file's bytes and checksum). Nothing is written when the POG already holds every item with the same value.
+
+    Args:
+        pog_path (str): The POG. Replaced by its successor, which is put back out if it does not pass hb.is_path_pog.
+        metadata (dict): Item name to text. TIFFTAG_ names go to the TIFF tags of that name, the rest to GDAL's metadata.
+            The POG_ items are the POG's own and cannot be set here.
+        intermediate_dir (str): Where the copy and the successor are written, on the POG's own volume. Defaults to the
+            POG's folder. Needs room for the file twice over.
+        remove_intermediate_files (bool): Delete the copy once the POG is replaced.
+    """
+    if any(key in POG_METADATA_KEYS for key in metadata):
+        raise ValueError(f'The POG_ metadata items are set when a POG is built, not here: {sorted(set(metadata) & set(POG_METADATA_KEYS))}')
+    if not is_path_pog(pog_path):
+        raise ValueError(f'Not a POG, so its metadata is not set here: {pog_path}')
+    ds = gdal.OpenEx(pog_path)
+    current = ds.GetMetadata() or {}
+    compression = ds.GetMetadata('IMAGE_STRUCTURE').get('COMPRESSION', 'DEFLATE')
+    blocksize, has_overviews = ds.GetRasterBand(1).GetBlockSize()[0], ds.GetRasterBand(1).GetOverviewCount() > 0
+    ds = None
+    metadata = {key: str(value) for key, value in metadata.items()}
+    if all(current.get(key) == value for key, value in metadata.items()):
+        return False
+    intermediate_dir = intermediate_dir or os.path.dirname(os.path.abspath(pog_path))
+    os.makedirs(intermediate_dir, exist_ok=True)
+    stem = os.path.splitext(os.path.basename(pog_path))[0]
+    copy_path, new_path = os.path.join(intermediate_dir, stem + '_metadata_copy.tif'), os.path.join(intermediate_dir, stem + '_metadata.tif')
+    shutil.copyfile(pog_path, copy_path)
+    ds = gdal.OpenEx(copy_path, gdal.GA_Update, open_options=['IGNORE_COG_LAYOUT_BREAK=YES'])
+    ds.SetMetadata({**current, **metadata})
+    ds = None
+    _copy_to_cog(copy_path, new_path, has_overviews, compression, blocksize)
+    # The successor is checked in the POG's place, where a denominator it names by a relative path resolves; the original waits beside the copy.
+    original_path = os.path.join(intermediate_dir, stem + '_metadata_original.tif')
+    os.replace(pog_path, original_path)
+    os.replace(new_path, pog_path)
+    if not is_path_pog(pog_path):
+        os.replace(pog_path, new_path)
+        os.replace(original_path, pog_path)
+        raise RuntimeError(f'The copy of {pog_path} with its metadata set is not a POG; the original is back in place and the copy is {new_path}')
+    os.remove(original_path)
+    if remove_intermediate_files:
+        os.remove(copy_path)
+    return True
 
 
 def is_path_subpog(path, check_tiled=True, full_check=False, raise_exceptions=False, verbose=False):

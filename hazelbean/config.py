@@ -296,12 +296,12 @@ luh_scenario_names = [
 ]
 
 luh_scenario_states_paths = OrderedDict()
-luh_scenario_states_paths['rcp26_ssp1'] = os.path.join(luh_data_dir, 'rcp26_ssp1', r"multiple-states_input4MIPs_landState_ScenarioMIP_UofMD-IMAGE-ssp126-2-1-f_gn_2015-2100.nc")
-luh_scenario_states_paths['rcp34_ssp4'] = os.path.join(luh_data_dir, 'rcp34_ssp4', r"multiple-states_input4MIPs_landState_ScenarioMIP_UofMD-GCAM-ssp434-2-1-f_gn_2015-2100.nc")
-luh_scenario_states_paths['rcp45_ssp2'] = os.path.join(luh_data_dir, 'rcp45_ssp2', r"multiple-states_input4MIPs_landState_ScenarioMIP_UofMD-MESSAGE-ssp245-2-1-f_gn_2015-2100.nc")
-luh_scenario_states_paths['rcp60_ssp4'] = os.path.join(luh_data_dir, 'rcp60_ssp4', r"multiple-states_input4MIPs_landState_ScenarioMIP_UofMD-GCAM-ssp460-2-1-f_gn_2015-2100.nc")
-luh_scenario_states_paths['rcp70_ssp3'] = os.path.join(luh_data_dir, 'rcp70_ssp3', r"multiple-states_input4MIPs_landState_ScenarioMIP_UofMD-AIM-ssp370-2-1-f_gn_2015-2100.nc")
-luh_scenario_states_paths['rcp85_ssp5'] = os.path.join(luh_data_dir, 'rcp85_ssp5', r"multiple-states_input4MIPs_landState_ScenarioMIP_UofMD-MAGPIE-ssp585-2-1-f_gn_2015-2100.nc")
+luh_scenario_states_paths['rcp26_ssp1'] = os.path.join(luh_data_dir, 'rcp26_ssp1', r"multiple-states_input4mips_landstate_scenariomip_uofmd-image-ssp126-2-1-f_gn_2015-2100.nc")
+luh_scenario_states_paths['rcp34_ssp4'] = os.path.join(luh_data_dir, 'rcp34_ssp4', r"multiple-states_input4mips_landstate_scenariomip_uofmd-gcam-ssp434-2-1-f_gn_2015-2100.nc")
+luh_scenario_states_paths['rcp45_ssp2'] = os.path.join(luh_data_dir, 'rcp45_ssp2', r"multiple-states_input4mips_landstate_scenariomip_uofmd-message-ssp245-2-1-f_gn_2015-2100.nc")
+luh_scenario_states_paths['rcp60_ssp4'] = os.path.join(luh_data_dir, 'rcp60_ssp4', r"multiple-states_input4mips_landstate_scenariomip_uofmd-gcam-ssp460-2-1-f_gn_2015-2100.nc")
+luh_scenario_states_paths['rcp70_ssp3'] = os.path.join(luh_data_dir, 'rcp70_ssp3', r"multiple-states_input4mips_landstate_scenariomip_uofmd-aim-ssp370-2-1-f_gn_2015-2100.nc")
+luh_scenario_states_paths['rcp85_ssp5'] = os.path.join(luh_data_dir, 'rcp85_ssp5', r"multiple-states_input4mips_landstate_scenariomip_uofmd-magpie-ssp585-2-1-f_gn_2015-2100.nc")
 luh_scenario_states_paths['historical'] = os.path.join(luh_data_dir, 'historical', r"states.nc")
 
 luh_scenario_management_paths = OrderedDict()

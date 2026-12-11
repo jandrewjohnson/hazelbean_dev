@@ -63,7 +63,8 @@ from hazelbean import cloud_utils
 __all__ = ["publish_base_data", "publish_base_data_from_manifests", "retire_base_data", "add_directory_to_base_data", "find_base_data_manifests",
            "write_base_data_index_pages", "resolve_dry_run", "read_base_data_legend", "get_legend_color_table", "get_qgis_color_map",
            "write_base_data_readme", "write_base_data_readme_html", "set_base_data_legend", "read_color_ramp", "get_color_ramp_stops", "get_qgis_color_ramp", "describe_color_ramp",
-           "get_raster_range", "get_raster_quantiles", "complete_color_ramp", "set_base_data_color_ramp"]
+           "get_raster_range", "get_raster_quantiles", "complete_color_ramp", "set_base_data_color_ramp", "get_base_data_raster_metadata", "embed_base_data_metadata",
+           "download_base_data", "describe_base_data_store_miss"]
 
 BUCKET = "teems-public-data"
 BUCKETS = {"public": BUCKET, "internal": "teems-private-data"}  # where each hosted tier's files are stored. Releases, catalogue entries, sidecars and pages are all in BUCKET, whatever the tier
@@ -91,10 +92,10 @@ RAW_FOLDER = "raw"  # a dataset folder's raw downloads, exactly as provided: rea
 INTERMEDIATE_FOLDER = "intermediate"  # the ingestion run file's ProjectFlow task folders (the dataset folder is its project folder): never listed or uploaded
 SUBPOG_FOLDER = "subpogs"  # a dataset folder's tiles, in one folder per tile set: listed and published through the tile set's VRT, never file by file
 PARTIAL_SUFFIX = "_partial.vrt"  # the VRT of a tile set whose tiles are still being produced
-KINDS_BY_EXTENSION = {".tif": "pog", ".tiff": "pog", ".csv": "table", ".xlsx": "table", ".gpkg": "vector", ".shp": "vector", ".vrt": "tileset"}
+KINDS_BY_EXTENSION = {".tif": "pog", ".tiff": "pog", ".csv": "table", ".xlsx": "table", ".gpkg": "vector", ".shp": "vector", ".vrt": "tileset", ".nc": "netcdf"}
 SHAPEFILE_SIDECARS = (".shx", ".dbf", ".prj", ".cpg", ".sbn", ".sbx", ".qix")  # copied with their .shp, but not datasets of their own
 CONTENT_TYPES = {".tif": "image/tiff", ".gpkg": "application/geopackage+sqlite3", ".csv": "text/csv", ".vrt": "application/xml",
-                 ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}  # the kinds publishing supports (a .vrt is a tile set's index)
+                 ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", ".nc": "application/x-netcdf"}  # the kinds publishing supports (a .vrt is a tile set's index; a .nc is a provider's NetCDF, hosted as it is)
 NOT_DATA = (".py", ".pyc", ".ipynb", ".r", ".sh", ".aux.xml", ".yml", ".md", README_HTML_NAME, MANIFEST_SUFFIX, LEGEND_SUFFIX)  # ingestion scripts, manifests, legends, readmes (and their pages), GDAL sidecars and the geometamaker yml sidecars (linneabean.metadata) aren't datasets
 PAGE_CACHE_CONTROL = "public, max-age=300"  # the index pages are rebuilt after every publish
 PAGE_FIELDS = (("variable_class", "Variable class"), ("units", "Units"), ("license", "Licence"), ("data_source", "Source"),
@@ -145,7 +146,8 @@ def add_directory_to_base_data(source_dir, ref_folder, manifest_path, license, u
     A categorical raster should come with a legend (legend, or an override): its colours are written into the header of a
     raster converted here, a raster that already is a POG is expected to carry them, and a new categorical row without a
     legend is reported as a warning (a raster of zone ids, where colours mean nothing, is the case that has none). A real run
-    also writes the folder's readme.md beside the manifest (write_base_data_readme).
+    also writes each new row's metadata into its raster's header (embed_base_data_metadata) and the folder's readme.md
+    beside the manifest (write_base_data_readme).
 
     Args:
         source_dir (str): The directory to add: usually the dataset's own folder in base_data, or anywhere on disk.
@@ -347,6 +349,8 @@ def add_directory_to_base_data(source_dir, ref_folder, manifest_path, license, u
     promoted = [r for r in existing["ref_path"] if is_promoted(r)]
     if rows or promoted:
         pd.concat([existing[~existing["ref_path"].isin(promoted)]] + ([pd.DataFrame(rows)[list(MANIFEST_COLUMNS)]] if rows else [])).to_csv(manifest_path, index=False, encoding="utf-8-sig")
+    if rows:  # a new row's raster takes its metadata into its header: it is not published yet, so its bytes may still change
+        embed_base_data_metadata(manifest_path, include=[row["ref_path"] for row in rows], tiers=TIERS, dry_run=False)
     if os.path.exists(manifest_path):
         write_base_data_readme(manifest_path, ref_folder=ref_folder)
     hb.log(f"Added {len(items)} files to base_data and {len(rows)} rows to {manifest_path}" + (f"; dropped the rows of promoted partial tile sets: {promoted}" if promoted else "")
@@ -598,10 +602,7 @@ def write_base_data_readme(manifest_path, ref_folder=None):
     """
     folder = os.path.dirname(os.path.abspath(manifest_path))
     rows = _read_manifest(manifest_path).to_dict("records")
-    if not ref_folder:  # the part of a row's ref path that ends with the manifest's folder: its rows may sit in subfolders
-        ref_folder = posixpath.dirname(rows[0]["ref_path"]) if rows else os.path.basename(folder)
-        while os.path.basename(folder) in ref_folder.split("/")[:-1]:
-            ref_folder = posixpath.dirname(ref_folder)
+    ref_folder = ref_folder or _get_manifest_ref_folder(manifest_path, rows)
     script_name = os.path.basename(manifest_path)[:-len(MANIFEST_SUFFIX)] + "_base_data_ingestion.py"
     docstring = _read_module_docstring(os.path.join(folder, script_name))
     escape = lambda text: str(text).replace("|", "\\|").replace("\n", " ")
@@ -724,6 +725,75 @@ def write_base_data_readme_html(site_dir=None, base_data_dir=None, manifest_path
     hb.log(f"Wrote {README_HTML_NAME} beside {len(html_paths)} readmes.")
     return html_paths
 
+def _get_manifest_ref_folder(manifest_path, rows):
+    """The place in base_data of a manifest's folder: the part of a row's ref path that ends with that folder, since its rows may sit in subfolders."""
+    folder = os.path.dirname(os.path.abspath(manifest_path))
+    ref_folder = posixpath.dirname(rows[0]["ref_path"]) if rows else os.path.basename(folder)
+    while os.path.basename(folder) in ref_folder.split("/")[:-1]:
+        ref_folder = posixpath.dirname(ref_folder)
+    return ref_folder
+
+def get_base_data_raster_metadata(manifest_path, row):
+    """What a dataset's readme says of one raster, as metadata items for the raster's own header.
+
+    The readme travels beside the data; these travel inside it, so a GeoTIFF that has left its folder still says what it
+    is. BASE_DATA_REF_PATH, _DESCRIPTION, _UNITS, _LICENSE, _SOURCE and _CODE are the manifest row's; BASE_DATA_COLOR_RAMP
+    is its colour ramp and BASE_DATA_LEGEND its legend file as CSV text (id, label, name, description, color), where it has
+    one; BASE_DATA_PROCESSING is the docstring of the ingestion script beside the manifest (the readme's summary and
+    processing steps); BASE_DATA_SITE is the data site. The description and the licence with the source are also given as
+    the TIFF tags every reader shows, TIFFTAG_IMAGEDESCRIPTION and TIFFTAG_COPYRIGHT, and the ref path as
+    TIFFTAG_DOCUMENTNAME. The tier is left out: it can change without the file changing.
+
+    Args:
+        manifest_path (str): The dataset's manifest, <name>_base_data_manifest.csv.
+        row (dict): One of its rows.
+
+    Returns:
+        dict: Item name to text; items with nothing to say are left out.
+    """
+    folder = os.path.dirname(os.path.abspath(manifest_path))
+    items = {"BASE_DATA_REF_PATH": row["ref_path"], "BASE_DATA_DESCRIPTION": row["description"], "BASE_DATA_UNITS": row["units"], "BASE_DATA_LICENSE": row["license"],
+             "BASE_DATA_SOURCE": row["data_source"], "BASE_DATA_CODE": row["code"], "BASE_DATA_COLOR_RAMP": row["color_ramp"], "BASE_DATA_SITE": URLS["public"],
+             "TIFFTAG_DOCUMENTNAME": row["ref_path"], "TIFFTAG_IMAGEDESCRIPTION": row["description"], "TIFFTAG_COPYRIGHT": f"{row['license']}. {row['data_source']}"}
+    if row["legend"]:
+        items["BASE_DATA_LEGEND"] = read_base_data_legend(os.path.join(folder, row["legend"]))[["id", "label", "name", "description", "color"]].to_csv(index=False).strip()
+    items["BASE_DATA_PROCESSING"] = _read_module_docstring(os.path.join(folder, os.path.basename(manifest_path)[:-len(MANIFEST_SUFFIX)] + "_base_data_ingestion.py"))
+    return {key: str(value).strip() for key, value in items.items() if value and str(value).strip()}
+
+def embed_base_data_metadata(manifest_path, include=None, tiers=("unpublished",), dry_run=True):
+    """Write each listed POG's metadata (get_base_data_raster_metadata) into its header, rewriting the file (hb.set_pog_metadata).
+
+    add_directory_to_base_data does this for the rows it adds; this is for rows already listed. Rewriting changes a file's
+    bytes, so a published file would no longer be the one in the store: by default only unpublished rows are done, and a
+    public or internal row is done only by naming its tier, after which it has to be published again as a new version. A
+    POG that already holds the same items is left alone, so a rerun writes nothing. Tile sets are not done (their VRT is
+    not a GeoTIFF, and their tiles are not listed), nor tables and vectors.
+
+    Args:
+        manifest_path (str): The dataset's manifest, <name>_base_data_manifest.csv, beside its data.
+        include (list): Patterns matched against each row's ref path and its file name; if given, only matching rows are done.
+        tiers (tuple): The tiers whose rows are done.
+        dry_run (bool or date): Report what would be done and write nothing. True by default (resolve_dry_run).
+
+    Returns:
+        list: The ref paths whose file was (or, in a dry run, would be) checked and rewritten if its metadata differed.
+    """
+    dry_run = resolve_dry_run(dry_run)
+    folder = os.path.dirname(os.path.abspath(manifest_path))
+    rows = _read_manifest(manifest_path).to_dict("records")
+    ref_folder = _get_manifest_ref_folder(manifest_path, rows)
+    matches = lambda r: not include or any(fnmatch.fnmatch(r, pattern) or fnmatch.fnmatch(posixpath.basename(r), pattern) for pattern in include)
+    rows = [row for row in rows if row["kind"] == "pog" and row["tier"] in tiers and matches(row["ref_path"])]
+    rewritten = []
+    for row in rows:
+        path = os.path.join(folder, *posixpath.relpath(row["ref_path"], ref_folder).split("/"))
+        if not os.path.exists(path):
+            hb.log(f"WARNING not on this machine, so its metadata is not embedded: {row['ref_path']}")
+        elif dry_run or hb.set_pog_metadata(path, get_base_data_raster_metadata(manifest_path, row), intermediate_dir=os.path.join(folder, INTERMEDIATE_FOLDER, "embed_base_data_metadata")):
+            rewritten.append(row["ref_path"])
+    hb.log(f"{'Dry run: would check' if dry_run else 'Embedded the metadata of'} {len(rewritten)} of the {len(rows)} POGs of {manifest_path} in tiers {tiers}")
+    return rewritten
+
 def set_base_data_legend(manifest_path, legend, include=None):
     """Name a legend on the categorical rasters a manifest already lists, and rewrite the folder's readme.
 
@@ -804,7 +874,8 @@ def publish_base_data_from_manifests(base_data_dir=None, manifest_paths=None, no
     The manifests (<name>_base_data_manifest.csv, each beside its dataset's ingestion script) are combined into one
     list; a ref path listed by two manifests is an error. A listed raster that isn't a POG yet is converted in place with
     its row's variable_class before anything else, on a real run only: a dry run reports it as 'needs_pog'. Public rows
-    publish: POG rasters (.tif), GeoPackage vectors (.gpkg), tables (.csv, .xlsx) and POG tile sets (.vrt, with their tiles;
+    publish: POG rasters (.tif), GeoPackage vectors (.gpkg), tables (.csv, .xlsx), NetCDF files (.nc, as their provider
+    made them: many variables and years in a file that models read directly) and POG tile sets (.vrt, with their tiles;
     a partial one too, marked as partial); shapefiles don't yet. A public row's file goes to data.teemlabs.org and an internal row's to the bucket behind the login; both are in the one release. Every row then gets a status: 'new' (not yet published), 'changed' (the local bytes differ from the published version), 'unchanged',
     'unpublished' (its tier is unpublished: listed, and hosted nowhere; these are counted, not named one by one),
     'unfinished' (published, but its plain path doesn't hold those bytes yet, because an earlier run stopped after its
@@ -1343,11 +1414,11 @@ def retire_base_data(ref_paths, note, remove_archived=False, site_dir=None, base
     return plan
 
 def check_publication_status(source_path, ref_path):
-    """Gate one dataset (a POG, a GeoPackage, a table, or a POG tile set by its VRT) and describe it for the catalogue. 'problems' is empty when it passes.
+    """Gate one dataset (a POG, a GeoPackage, a table, a NetCDF file, or a POG tile set by its VRT) and describe it for the catalogue. 'problems' is empty when it passes.
 
     POG conformance (variable class, nodata convention, overviews and their rule, exact statistics, COG layout) is entirely
     hb.is_path_pog's job. Only the store's own rules are checked here: how ref paths are named, and what publishing supports.
-    A vector or table is taken as it is: it gets files and hashes but no lattice or semantics. A tile set is gated by
+    A vector, table or NetCDF file is taken as it is: it gets files and hashes but no lattice or semantics. A tile set is gated by
     hb.is_path_pog_tileset; its files are its VRT, then its tiles, and its lattice says how many tiles it has and whether it
     is partial (its VRT is named <stem>_partial.vrt)."""
     extension = os.path.splitext(ref_path)[1].lower()
@@ -1361,7 +1432,7 @@ def check_publication_status(source_path, ref_path):
     if any(t in REVISION_TOKENS or re.fullmatch(r"v\d+", t) for t in os.path.splitext(components[-1])[0].split("_")):
         d["problems"].append("file names carry meaning, never revisions such as _v2 or _final")
     if extension not in CONTENT_TYPES:
-        d["problems"].append(f"publishing supports .tif POGs, .gpkg vectors, .csv or .xlsx tables and .vrt tile sets, not {extension or 'no extension'}")
+        d["problems"].append(f"publishing supports .tif POGs, .gpkg vectors, .csv or .xlsx tables, .nc NetCDF files and .vrt tile sets, not {extension or 'no extension'}")
         return d
     if os.path.splitext(source_path)[1].lower() != extension or not os.path.isfile(source_path):
         d["problems"].append(f"need an existing {extension} source for a {extension} ref path: {source_path}")
@@ -1401,9 +1472,85 @@ def check_publication_status(source_path, ref_path):
     d["dataset_sha256"] = _get_tileset_sha256([(f["ref_path"], f["sha256"]) for f in d["files"]]) if extension == ".vrt" else _get_dataset_sha256(ref_path, d["files"][0]["sha256"])
     return d
 
+_latest_release_datasets = {}  # the store's address -> the datasets of its latest release (None when it could not be read), read once per process
+
+def _read_latest_release_datasets(url):
+    """The datasets of the store's latest release (ref path -> its entry in the release), read over HTTP once per process; None when the store can't be reached."""
+    if url not in _latest_release_datasets:
+        import requests
+        try:
+            release_id = requests.get(f"{url}/{LATEST_KEY}", timeout=(5, 30)).json()["release"]
+            _latest_release_datasets[url] = dict(requests.get(f"{url}/_release/{release_id}.json", timeout=(5, 30)).json()["datasets"], _release=release_id)
+        except Exception as e:  # offline, or the store is down: get_path goes on without it
+            hb.log(f"The base data store at {url} could not be read ({type(e).__name__}), so nothing is downloaded from it in this run.")
+            _latest_release_datasets[url] = None
+    return _latest_release_datasets[url]
+
+def describe_base_data_store_miss(ref_path, url=None):
+    """Why download_base_data did not fetch ref_path, in a few words, for get_path's not-found message."""
+    url = url or URLS["public"]
+    datasets = _read_latest_release_datasets(url)
+    if datasets is None:
+        return "could not be reached"
+    if ref_path not in datasets:
+        return f"release {datasets['_release']} does not hold this ref path"
+    if datasets[ref_path].get("tier", "public") != "public":
+        return f"listed on the {datasets[ref_path]['tier']} tier, which needs credentials: download it by hand from {URLS[datasets[ref_path]['tier']]}/{ref_path}"
+    if ref_path.endswith(".vrt"):
+        return "a tile set, which get_path does not download yet"
+    return "the download failed; see the log"
+
+def download_base_data(ref_path, destination_path, url=None, verbose=False):
+    """Download a dataset of the base data store's latest release to destination_path. Returns True when the file is now there.
+
+    What p.get_path does for a ref path found nowhere on the machine. The store is read openly over HTTP at
+    https://data.teemlabs.org, with no credentials: the latest release says whether it holds ref_path, the dataset's catalogue
+    entry gives the file's size and sha256, and the file is written beside destination_path under a temporary name, checked
+    against that hash, and only then moved into place, so an interrupted or damaged download never leaves a file that looks
+    whole. Returns False, and writes nothing, when the store can't be reached, when the release doesn't hold ref_path
+    (the usual case: a file a task is about to make), when the dataset is on the internal tier (it needs credentials) or is
+    a tile set (a VRT with its tiles, not fetched yet), or when the download fails its check. The release is read once per
+    process, so a ref path the store does not hold costs no request.
+
+    Args:
+        ref_path (str): The dataset's ref path, forward-slashed, e.g. 'pyramids/ha_per_cell_300sec.tif'.
+        destination_path (str): Where the file goes, usually <base_data_dir>/<ref_path>.
+        url (str): The store's address. Defaults to URLS['public'].
+        verbose (bool): Also log a ref path the store does not hold.
+    """
+    import requests
+    url = url or URLS["public"]
+    datasets = _read_latest_release_datasets(url)
+    if datasets is None or ref_path not in datasets or datasets[ref_path].get("tier", "public") != "public" or ref_path.endswith(".vrt"):
+        if verbose or (datasets and ref_path in datasets):
+            hb.log(f"get_path: {ref_path} is not downloaded from the base data store: {describe_base_data_store_miss(ref_path, url)}.")
+        return False
+    partial_path = destination_path + ".download"
+    try:
+        entry = requests.get(f"{url}/_catalogue/{ref_path}/{datasets[ref_path]['release']}.json", timeout=(5, 30)).json()
+        file = entry["files"][0]
+        hb.log(f"get_path: downloading {ref_path} ({_format_size(file['size'])}, version {entry['version']}, release {entry['release']}) from {url} to {destination_path}")
+        os.makedirs(os.path.dirname(os.path.abspath(destination_path)), exist_ok=True)
+        sha256 = hashlib.sha256()
+        with requests.get(f"{url}/{ref_path}", stream=True, timeout=(5, 120)) as response:
+            response.raise_for_status()
+            with open(partial_path, "wb") as f:
+                for chunk in response.iter_content(chunk_size=8 * 1024 * 1024):
+                    f.write(chunk)
+                    sha256.update(chunk)
+        if sha256.hexdigest() != file["sha256"]:
+            raise ValueError(f"its sha256 is {sha256.hexdigest()}, and the catalogue says {file['sha256']}")
+        os.replace(partial_path, destination_path)
+        return True
+    except Exception as e:
+        hb.log(f"WARNING get_path: the download of {ref_path} from {url} failed ({type(e).__name__}: {e}); nothing was kept.")
+        if os.path.exists(partial_path):
+            os.remove(partial_path)
+        return False
+
 def _is_publishable(row):
     """Whether a manifest row is of a kind and tier publishing supports: a public or internal single file of a known extension, or tile set's VRT."""
-    return row["tier"] in BUCKETS and row["kind"] in ("pog", "vector", "table", "tileset") and os.path.splitext(row["ref_path"])[1].lower() in CONTENT_TYPES
+    return row["tier"] in BUCKETS and row["kind"] in ("pog", "vector", "table", "netcdf", "tileset") and os.path.splitext(row["ref_path"])[1].lower() in CONTENT_TYPES
 
 def _get_content_type(ref_path):
     return CONTENT_TYPES[os.path.splitext(ref_path)[1].lower()]

@@ -411,57 +411,53 @@ class TestPrependPossibleDirs(GetPathUnitTest):
         self.assertEqual(resolved_path, custom_file_path)
 
 
-class TestCloudStorageIntegration(GetPathUnitTest):
-    """Test cloud storage integration with mocking - from nested get_path/test_cloud_storage.py"""
-    
+class TestBaseDataStoreDownload(GetPathUnitTest):
+    """get_path's last resort is the base data store (data.teemlabs.org); the store itself is mocked here."""
+
+    def setUp(self):
+        super().setUp()
+        self.p.base_data_dir = os.path.join(self.test_dir, "base_data")  # a folder of this test, not the repository data the base class points at
+        self.p.shared_data_dirs = []
+
     @pytest.mark.unit
-    @pytest.mark.xfail(
-        reason="Investigation needed: get_path() raises NameError for missing files (unusual - Python convention is FileNotFoundError). Need to determine if this is intended behavior. See KNOWN_BUGS.md #get_path_exception_type",
-        strict=False,
-        raises=NameError
-    )
-    def test_google_cloud_bucket_integration(self):
-        """Test Google Cloud bucket integration (without actual cloud calls)"""
-        # Arrange
-        self.p.input_bucket_name = "test-hazelbean-bucket"
-        test_file = "cloud_test_file.tif"
-        
-        # Act
-        resolved_path = self.p.get_path(test_file, raise_error_if_fail=False)
-        
-        # Assert
-        # Should return a valid path (either local or constructed cloud path)
-        self.assertIsInstance(resolved_path, str)
-        self.assertIn(test_file, resolved_path)
-        
+    def test_a_file_found_nowhere_is_downloaded_from_the_store(self):
+        """A ref path found in no local root is asked of the store, and the downloaded path in base_data_dir is returned."""
+        def fake_download(ref_path, destination_path, **kwargs):
+            os.makedirs(os.path.dirname(destination_path), exist_ok=True)
+            with open(destination_path, "w") as f:
+                f.write("from the store")
+            return True
+
+        with patch.object(hb, "download_base_data", side_effect=fake_download) as download:
+            resolved_path = self.p.get_path("some_collection/only_in_store.csv")
+
+        self.assertEqual(download.call_args[0][0], "some_collection/only_in_store.csv")
+        self.assertEqual(os.path.normpath(resolved_path), os.path.normpath(os.path.join(self.p.base_data_dir, "some_collection", "only_in_store.csv")))
+        self.assertTrue(os.path.exists(resolved_path))
+
     @pytest.mark.unit
-    def test_bucket_name_assignment(self):
-        """Test bucket name assignment"""
-        # Arrange & Act
-        self.p.input_bucket_name = "test-bucket"
-        
-        # Assert
-        self.assertEqual(self.p.input_bucket_name, "test-bucket")
-        
+    def test_a_file_the_store_does_not_hold_falls_through(self):
+        """When the store does not hold the ref path either, get_path returns the path where the file would be made."""
+        with patch.object(hb, "download_base_data", return_value=False) as download:
+            resolved_path = self.p.get_path("not_anywhere.tif", raise_error_if_fail=False)
+
+        self.assertTrue(download.called)
+        self.assertIn("not_anywhere.tif", resolved_path)
+        self.assertFalse(os.path.exists(resolved_path))
+
     @pytest.mark.unit
-    @pytest.mark.xfail(
-        reason="Investigation needed: get_path() raises NameError for missing files (unusual - Python convention is FileNotFoundError). Need to determine if this is intended behavior. See KNOWN_BUGS.md #get_path_exception_type",
-        strict=False,
-        raises=NameError
-    )
-    def test_cloud_path_fallback(self):
-        """Test cloud path fallback when local file not found"""
-        # Arrange
-        self.p.input_bucket_name = "test-bucket"
-        test_file = "only_in_cloud.tif"
-            
-        # Act
-        resolved_path = self.p.get_path(test_file, raise_error_if_fail=False)
-        
-        # Assert
-        # Should return a constructed path even if file doesn't exist locally
-        self.assertIsInstance(resolved_path, str)
-        self.assertIn(test_file, resolved_path)
+    def test_a_local_file_never_asks_the_store(self):
+        """A file found on the machine is returned without a request to the store."""
+        local_path = os.path.join(self.p.base_data_dir, "local_only.csv")
+        os.makedirs(self.p.base_data_dir, exist_ok=True)
+        with open(local_path, "w") as f:
+            f.write("local")
+
+        with patch.object(hb, "download_base_data") as download:
+            resolved_path = self.p.get_path("local_only.csv")
+
+        self.assertFalse(download.called)
+        self.assertEqual(os.path.normpath(resolved_path), os.path.normpath(local_path))
 
 
 class TestIntegrationWithExistingData(GetPathUnitTest):

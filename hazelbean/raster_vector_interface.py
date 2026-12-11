@@ -19,7 +19,7 @@ from pygeoprocessing.geoprocessing import *
 from hazelbean import calculation_core
 from hazelbean.calculation_core import cython_functions
 from osgeo import gdal, ogr, osr
-from hazelbean import cloud_utils
+from hazelbean import cloud_utils  # not used here; kept so hb.cloud_utils stays reachable as it was
 
 
 
@@ -1087,15 +1087,11 @@ def vector_super_simplify(input_vector_path, id_column_label, blur_size, output_
 
     gdf = gpd.read_file(input_vector_path)
     
-    match_raster_refpath = hb.get_path(hb.ha_per_cell_ref_paths[blur_size])
+    # hb.get_path finds the match raster in base_data, or downloads it there from the base data store.
+    match_raster_path = hb.get_path(hb.ha_per_cell_ref_paths[blur_size])
     
     
     processing_size_arcseconds = 10.0
-    
-    
-    base_data_dir = 'data'
-    match_raster_path = os.path.join(base_data_dir, match_raster_refpath)
-    cloud_utils.download_bucket_refpath(match_raster_path, base_data_dir)
     
     # Rasterize on id_column
     output_raster_path = os.path.splitext(output_path)[0] + '_raster_ids.tif'

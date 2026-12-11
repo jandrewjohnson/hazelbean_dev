@@ -623,6 +623,22 @@ def test_vectors_and_tables_publish_as_plain_files_and_shapefiles_stay_unsupport
     again = store.publish_base_data_from_manifests(base_data_dir=mixed_manifest, client=r2)
     assert again["statuses"]["cartographic/ee/regions.gpkg"] == "unchanged" and again["plan"] is None
 
+def test_a_netcdf_file_publishes_as_it_is(manifest):
+    base_data_dir, r2 = manifest[1], FakeR2()
+    folder = os.path.join(base_data_dir, "luh2")
+    os.makedirs(folder)
+    nc_path = os.path.join(folder, "states.nc")
+    with open(nc_path, "wb") as f:
+        f.write(b"CDF\x01 not read, only hashed and uploaded")
+    row = dict(ref_path="luh2/states.nc", kind="netcdf", tier="public", variable_class="", code="test", legend="", color_ramp="", license="CC-BY-4.0", units="share of the cell", data_source="made up", description="States.")
+    pd.DataFrame([row])[list(store.MANIFEST_COLUMNS)].to_csv(os.path.join(folder, "luh2_base_data_manifest.csv"), index=False, encoding="utf-8-sig")
+    assert store.publish_base_data_from_manifests(base_data_dir=base_data_dir, client=r2)["statuses"]["luh2/states.nc"] == "new" and r2.objects == {}
+    result = store.publish_base_data_from_manifests(base_data_dir=base_data_dir, note="States.", dry_run=False, client=r2)
+    assert r2.body("luh2/states.nc") == read(nc_path) and r2.objects["luh2/states.nc"][1]["sha256"] == hb.hash_file_path(nc_path)
+    entry = r2.json(f"_catalogue/luh2/states.nc/{result['plan']['release']}.json")
+    assert entry["kind"] == "netcdf" and entry["lattice"] is None
+    assert store.publish_base_data_from_manifests(base_data_dir=base_data_dir, client=r2)["statuses"]["luh2/states.nc"] == "unchanged"
+
 def test_gate_refuses_an_unsupported_extension_and_a_mismatched_source(tmp_path, pogs):
     txt = tmp_path / "notes.txt"; txt.write_text("x")
     assert "publishing supports .tif POGs" in store.check_publication_status(str(txt), "cartographic/notes.txt")["problems"][0]
@@ -764,6 +780,33 @@ def test_add_directory_gives_a_categorical_raster_its_legend_colours_and_writes_
     assert readme.rstrip().endswith("Part of the TEEMs base data, https://data.teemlabs.org.*") and "This file is generated" not in readme.split("## Metadata")[0]  # the note on how it was made comes last
     again = store.add_directory_to_base_data(folder, "lulc/toy", manifest_path, legend="lulc_toy_base_data_legend.csv", **kwargs)
     assert set(again["actions"].values()) == {"already there"} and again["warnings"] == [] and again["problems"] == []
+
+def test_a_new_raster_takes_its_metadata_into_its_header_and_stays_a_pog(categorical):
+    from osgeo import gdal
+    folder, base_data_dir, manifest_path = categorical
+    store.add_directory_to_base_data(folder, "lulc/toy", manifest_path, legend="lulc_toy_base_data_legend.csv", dry_run=False, base_data_dir=base_data_dir,
+                                     variable_class="categorical", client=FakeR2(), **METADATA)
+    pog = os.path.join(folder, "lulc_toy_2020.tif")
+    ds = gdal.Open(pog)
+    metadata, cells, color = ds.GetMetadata(), ds.GetRasterBand(1).ReadAsArray(), ds.GetRasterBand(1).GetColorTable().GetColorEntry(1)
+    ds = None
+    row = store._read_manifest(manifest_path).to_dict("records")[0]
+    assert hb.is_path_pog(pog) and hb.pog.is_path_pog_overview_conformant(pog) and metadata["POG_VARIABLE_CLASS"] == "categorical" and color == (255, 255, 100, 255)
+    assert metadata["BASE_DATA_REF_PATH"] == metadata["TIFFTAG_DOCUMENTNAME"] == "lulc/toy/lulc_toy_2020.tif" and metadata["BASE_DATA_UNITS"] == row["units"]
+    assert metadata["BASE_DATA_DESCRIPTION"] == metadata["TIFFTAG_IMAGEDESCRIPTION"] == row["description"] and row["license"] in metadata["TIFFTAG_COPYRIGHT"]
+    assert metadata["BASE_DATA_LEGEND"].startswith("id,label,name,description,color\n") and "cropland,\"Cropland, rainfed\"" in metadata["BASE_DATA_LEGEND"]
+    assert "A toy land cover map." in metadata["BASE_DATA_PROCESSING"] and "BASE_DATA_COLOR_RAMP" not in metadata
+    assert store.embed_base_data_metadata(manifest_path, tiers=store.TIERS, dry_run=False) == []  # nothing differs, so nothing is rewritten
+    df = store._read_manifest(manifest_path)
+    df["units"] = "class code, corrected"
+    df.to_csv(manifest_path, index=False, encoding="utf-8-sig")
+    assert store.embed_base_data_metadata(manifest_path, dry_run=False) == []  # a public row is not rewritten unless its tier is named
+    assert store.embed_base_data_metadata(manifest_path, tiers=("public",), dry_run=False) == ["lulc/toy/lulc_toy_2020.tif"]
+    ds = gdal.Open(pog)
+    assert ds.GetMetadataItem("BASE_DATA_UNITS") == "class code, corrected" and (ds.GetRasterBand(1).ReadAsArray() == cells).all() and hb.is_path_pog(pog)
+    ds = None
+    with pytest.raises(ValueError, match="POG_"):
+        hb.set_pog_metadata(pog, {"POG_VARIABLE_CLASS": "extensive"})
 
 @needs_quarto
 def test_writing_the_readme_writes_its_page(categorical, site, monkeypatch):
