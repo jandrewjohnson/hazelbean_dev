@@ -1,7 +1,10 @@
-import os, sys, shutil, random, math, atexit, time, json
+import os, sys, shutil, random, math, atexit, time, json, numbers
 
 from osgeo import gdal, ogr, osr
 import numpy as np
+import pandas as pd
+import pyproj
+import shapely
 
 import hazelbean as hb
 import hazelbean.geoprocessing_extension
@@ -985,3 +988,256 @@ def force_global_angular_data_to_equal_area_earth_grid(input_path, output_path):
 
 
 
+
+
+def get_overlap_areas_of_lattice_cells_on_grid(source_ids, source_geotransform, source_shape,
+                                               target_geotransform, target_shape, target_crs,
+                                               subdivision_levels=(2, 8),
+                                               conservation_rtol=1e-9, conservation_atol_m2=1e-3,
+                                               refinement_rtol=1e-3, refinement_sliver_fraction=1e-6,
+                                               max_vertices_per_chunk=2_000_000):
+    """Planar areas, in square metres of target_crs, where WGS84 lattice cells overlap the cells of a projected grid.
+
+    Each requested source cell is built as a lon/lat square, every edge is split into 2**k segments, the vertices
+    are projected to target_crs and the polygon is intersected with the axis-aligned target cells it can touch.
+    The area outside the target grid's rectangle is computed separately as a geometric difference, so the
+    conservation check source = assigned + outside compares two independent calculations. Levels k run from
+    subdivision_levels[0] to subdivision_levels[1]. The first level whose results agree with the previous level
+    (see Returns) is returned. Agreement between two levels is numerical evidence, not an error bound.
+
+    Limits: the source is assumed to be EPSG:4326 longitude/latitude in degrees. Requested cells touching latitude
+    +-90 are rejected, and a lattice extending past longitude +-180 is rejected. Cells are never split across the
+    antimeridian. Masks, nodata and coefficients are the caller's quantities. No requested id is ever dropped.
+
+    Args:
+        source_ids (array-like of int): ids on the source lattice, id = row * n_cols + col. Id 0 is cell (0, 0).
+            Must be unique and within the lattice. May be empty.
+        source_geotransform (sequence of 6 float): north-up GDAL geotransform of the WGS84 source lattice.
+        source_shape (tuple of 2 int): (n_rows, n_cols) of the source lattice.
+        target_geotransform (sequence of 6 float): north-up GDAL geotransform of the target grid, in metres.
+        target_shape (tuple of 2 int): (n_rows, n_cols) of the target grid.
+        target_crs: anything pyproj.CRS.from_user_input accepts. Must be projected with metre axes.
+        subdivision_levels (tuple of 2 int): first and last k, with 0 <= first <= last <= 10.
+        conservation_rtol (float): relative part of the per-source and per-target conservation tolerance.
+        conservation_atol_m2 (float): absolute part of the conservation tolerance, in m2.
+        refinement_rtol (float): relative change allowed between consecutive levels. Must be > 0.
+        refinement_sliver_fraction (float): absolute floor of the allowed change, as a fraction of the source cell
+            area (overlaps, source and outside areas) or of the target cell area (target totals).
+        max_vertices_per_chunk (int): bound on the projected vertices held at once. Must fit one cell at the
+            last level, 4 * 2**last.
+
+    Returns:
+        dict with
+            'overlaps' (pd.DataFrame): source_id, target_row, target_col, overlap_area_m2. One row per positive
+                overlap, unique key, sorted.
+            'ledger' (pd.DataFrame): one row for every requested id, sorted by source_id, with source_row,
+                source_col, source_area_m2, assigned_area_m2, outside_grid_area_m2, conservation_residual_m2
+                and conservation_tolerance_m2.
+            'refinement' (pd.DataFrame): one row per level tried, with the largest change in m2 and the number
+                of failures for overlaps, source areas, outside areas and target totals, the largest
+                per-source redistribution sum(|change in overlaps|) / source_area, and the largest conservation
+                residual.
+            'converged' (bool): True if a level agreed with the previous one under
+                |a_k - a_{k-1}| <= max(refinement_rtol * |a_k|, refinement_sliver_fraction * reference_area)
+                for every quantity and every redistribution <= refinement_rtol. Absent keys count as 0. Nonempty
+                input with a single level is never converged. Empty input is converged at the first level.
+            'level' (int): the k of the returned tables.
+
+    Raises:
+        ValueError: on invalid input, on projected geometry that is non-finite, invalid or of zero area, and when
+            the returned tables fail the conservation check.
+    """
+    for name, gt in (('source_geotransform', source_geotransform), ('target_geotransform', target_geotransform)):
+        gt = np.asarray(gt, dtype=float)
+        if gt.shape != (6,) or not np.all(np.isfinite(gt)) or gt[2] != 0 or gt[4] != 0 or gt[1] <= 0 or gt[5] >= 0:
+            raise ValueError(f"{name} must be six finite numbers of a north-up grid without rotation or skew "
+                             f"(gt[1] > 0, gt[5] < 0, gt[2] == gt[4] == 0). Got {gt.tolist()}.")
+    for name, shape in (('source_shape', source_shape), ('target_shape', target_shape)):
+        if len(shape) != 2 or not all(isinstance(v, numbers.Integral) and not isinstance(v, bool) and v > 0 for v in shape):
+            raise ValueError(f"{name} must be two positive ints. Got {shape}.")
+    for name, value, minimum_exclusive in (('conservation_rtol', conservation_rtol, False),
+                                           ('conservation_atol_m2', conservation_atol_m2, False),
+                                           ('refinement_rtol', refinement_rtol, True),
+                                           ('refinement_sliver_fraction', refinement_sliver_fraction, False)):
+        if isinstance(value, bool) or not isinstance(value, numbers.Real) or not math.isfinite(value) or value < 0 or (minimum_exclusive and value == 0):
+            raise ValueError(f"{name} must be a finite number {'> 0' if minimum_exclusive else '>= 0'}. Got {value!r}.")
+    if (len(subdivision_levels) != 2 or not all(isinstance(v, numbers.Integral) and not isinstance(v, bool) for v in subdivision_levels)
+            or not 0 <= subdivision_levels[0] <= subdivision_levels[1] <= 10):
+        raise ValueError(f"subdivision_levels must be two ints with 0 <= first <= last <= 10. Got {subdivision_levels}.")
+    first_level, last_level = subdivision_levels
+    if (isinstance(max_vertices_per_chunk, bool) or not isinstance(max_vertices_per_chunk, numbers.Integral)
+            or max_vertices_per_chunk < 4 * 2 ** last_level):
+        raise ValueError(f"max_vertices_per_chunk must be an int >= 4 * 2**{last_level}. Got {max_vertices_per_chunk!r}.")
+    try:
+        target_crs = pyproj.CRS.from_user_input(target_crs)
+    except pyproj.exceptions.CRSError as e:
+        raise ValueError(f"target_crs could not be parsed: {e}") from e
+    if not target_crs.is_projected or any(axis.unit_name not in ('metre', 'meter') for axis in target_crs.axis_info):
+        raise ValueError(f"target_crs must be a projected CRS with metre axes. Got {target_crs.name}.")
+
+    source_ids = np.asarray(source_ids)
+    if source_ids.ndim != 1 or (source_ids.size and (source_ids.dtype == bool or not np.issubdtype(source_ids.dtype, np.integer))):
+        raise ValueError(f"source_ids must be a 1-D integer array. Got dtype {source_ids.dtype} with shape {source_ids.shape}.")
+    source_ids = source_ids.astype(np.int64)
+    n_source_rows, n_source_cols = (int(v) for v in source_shape)
+    outside_lattice = source_ids[(source_ids < 0) | (source_ids >= n_source_rows * n_source_cols)]
+    if outside_lattice.size:
+        raise ValueError(f"source_ids outside the {n_source_rows} x {n_source_cols} lattice: {outside_lattice[:10].tolist()}.")
+    unique_ids, counts = np.unique(source_ids, return_counts=True)
+    if (counts > 1).any():
+        raise ValueError(f"source_ids are not unique. Repeated: {unique_ids[counts > 1][:10].tolist()}.")
+
+    sx0, sdx, _, sy0, _, sdy = (float(v) for v in source_geotransform)
+    eps_degrees = 1e-9
+    if sx0 < -180 - eps_degrees or sx0 + n_source_cols * sdx > 180 + eps_degrees:
+        raise ValueError(f"source lattice spans longitude {sx0} to {sx0 + n_source_cols * sdx}, past +-180, which is not supported.")
+    if sy0 > 90 + eps_degrees or sy0 + n_source_rows * sdy < -90 - eps_degrees:
+        raise ValueError(f"source lattice spans latitude {sy0 + n_source_rows * sdy} to {sy0}, past +-90.")
+    source_rows, source_cols = unique_ids // n_source_cols, unique_ids % n_source_cols
+    west, east = sx0 + source_cols * sdx, sx0 + (source_cols + 1) * sdx
+    north, south = sy0 + source_rows * sdy, sy0 + (source_rows + 1) * sdy
+    at_pole = (north >= 90 - eps_degrees) | (south <= -90 + eps_degrees)
+    if at_pole.any():
+        raise ValueError(f"source cells touching latitude +-90 are not supported: {unique_ids[at_pole][:10].tolist()}.")
+
+    tx0, tdx, _, ty0, _, tdy = (float(v) for v in target_geotransform)
+    n_target_rows, n_target_cols = (int(v) for v in target_shape)
+    target_cell_area_m2 = tdx * -tdy
+    grid_rectangle = shapely.box(tx0, ty0 + n_target_rows * tdy, tx0 + n_target_cols * tdx, ty0)
+    transformer = pyproj.Transformer.from_crs('EPSG:4326', target_crs, always_xy=True)
+
+    keys = ['source_id', 'target_row', 'target_col']
+    refinement_rows = []
+    previous = None
+    for level in range(first_level, last_level + 1):
+        n_segments = 2 ** level
+        t = np.arange(n_segments) / n_segments  # level k's vertices are a subset of level k + 1's
+        chunk_size = max_vertices_per_chunk // (4 * n_segments)
+        overlap_parts, source_area, outside_area = [], np.zeros(unique_ids.size), np.zeros(unique_ids.size)
+        for start in range(0, unique_ids.size, chunk_size):
+            chunk = slice(start, start + chunk_size)
+            w, e, n, s = (a[chunk, None] for a in (west, east, north, south))
+            ones = np.ones_like(t)
+            lon = np.concatenate([w + (e - w) * t, e * ones, e - (e - w) * t, w * ones], axis=1)
+            lat = np.concatenate([n * ones, n - (n - s) * t, s * ones, s + (n - s) * t], axis=1)
+            x, y = transformer.transform(lon, lat)
+            coords = np.stack([x, y], axis=-1)
+            chunk_ids = unique_ids[chunk]
+            nonfinite = ~np.isfinite(coords).all(axis=(1, 2))
+            if nonfinite.any():
+                raise ValueError(f"source cells project to non-finite coordinates in {target_crs.name}: {chunk_ids[nonfinite][:10].tolist()}.")
+            polygons = shapely.polygons(coords)
+            areas = shapely.area(polygons)
+            bad = ~shapely.is_valid(polygons) | ~(areas > 0)
+            if bad.any():
+                raise ValueError(f"source cells project to invalid or zero-area polygons in {target_crs.name}: {chunk_ids[bad][:10].tolist()}.")
+            source_area[chunk] = areas
+            outside_area[chunk] = shapely.area(shapely.difference(polygons, grid_rectangle))
+
+            xmin, ymin, xmax, ymax = shapely.bounds(polygons).T
+            c0 = np.maximum(np.floor((xmin - tx0) / tdx), 0).astype(np.int64)
+            c1 = np.minimum(np.floor((xmax - tx0) / tdx), n_target_cols - 1).astype(np.int64)
+            r0 = np.maximum(np.floor((ymax - ty0) / tdy), 0).astype(np.int64)
+            r1 = np.minimum(np.floor((ymin - ty0) / tdy), n_target_rows - 1).astype(np.int64)
+            n_c, n_r = c1 - c0 + 1, r1 - r0 + 1
+            n_candidates = np.where((n_c > 0) & (n_r > 0), n_c * n_r, 0)
+            which = np.repeat(np.arange(chunk_ids.size), n_candidates)
+            within = np.arange(n_candidates.sum()) - np.repeat(np.cumsum(n_candidates) - n_candidates, n_candidates)
+            rows, cols = r0[which] + within // n_c[which], c0[which] + within % n_c[which]
+            boxes = shapely.box(tx0 + cols * tdx, ty0 + (rows + 1) * tdy, tx0 + (cols + 1) * tdx, ty0 + rows * tdy)
+            overlap = shapely.area(shapely.intersection(polygons[which], boxes))
+            positive = overlap > 0
+            overlap_parts.append(pd.DataFrame({'source_id': chunk_ids[which][positive], 'target_row': rows[positive],
+                                               'target_col': cols[positive], 'overlap_area_m2': overlap[positive]}))
+
+        overlaps = (pd.concat(overlap_parts, ignore_index=True) if overlap_parts else
+                    pd.DataFrame({'source_id': np.array([], np.int64), 'target_row': np.array([], np.int64),
+                                  'target_col': np.array([], np.int64), 'overlap_area_m2': np.array([], float)}))
+        overlaps = overlaps.sort_values(keys, ignore_index=True)
+        ledger = pd.DataFrame({'source_id': unique_ids, 'source_row': source_rows, 'source_col': source_cols,
+                               'source_area_m2': source_area, 'outside_grid_area_m2': outside_area})
+        assigned, residual, tolerance = _check_overlap_conservation(overlaps, ledger, source_ids, target_cell_area_m2,
+                                                                    conservation_rtol, conservation_atol_m2)
+        ledger.insert(4, 'assigned_area_m2', assigned)
+        ledger['conservation_residual_m2'] = residual
+        ledger['conservation_tolerance_m2'] = tolerance
+
+        row = {'level': level, 'n_segments_per_edge': n_segments, 'n_overlaps': len(overlaps),
+               'max_abs_conservation_residual_m2': float(np.abs(residual).max()) if residual.size else 0.0}
+        if previous is not None:
+            row.update(_compare_overlap_levels(previous, (overlaps, ledger), target_cell_area_m2,
+                                               refinement_rtol, refinement_sliver_fraction))
+        refinement_rows.append(row)
+        converged = unique_ids.size == 0 or row.get('passed', False)
+        if converged:
+            break
+        previous = (overlaps, ledger)
+
+    return {'overlaps': overlaps, 'ledger': ledger, 'refinement': pd.DataFrame(refinement_rows),
+            'converged': bool(converged), 'level': level}
+
+
+def _check_overlap_conservation(overlaps, ledger, requested_ids, target_cell_area_m2, conservation_rtol, conservation_atol_m2):
+    """Raise ValueError unless the overlap table and ledger conserve area. Returns assigned, residual and tolerance per ledger row.
+
+    Assigned area is summed from the overlap table, so a changed overlap value changes the residual.
+    """
+    keys = ['source_id', 'target_row', 'target_col']
+    if overlaps.duplicated(keys).any():
+        raise ValueError(f"overlap keys are not unique: {overlaps.loc[overlaps.duplicated(keys, keep=False), keys].head().values.tolist()}.")
+    if (overlaps['overlap_area_m2'] < 0).any():
+        raise ValueError(f"negative overlap areas: {overlaps.loc[overlaps['overlap_area_m2'] < 0].head().values.tolist()}.")
+    ledger_ids = ledger['source_id'].to_numpy()
+    if ledger['source_id'].duplicated().any() or set(ledger_ids.tolist()) != set(np.asarray(requested_ids).tolist()):
+        raise ValueError("the ledger does not hold every requested source id exactly once.")
+    unknown = set(overlaps['source_id'].tolist()) - set(ledger_ids.tolist())
+    if unknown:
+        raise ValueError(f"overlaps reference source ids missing from the ledger: {sorted(unknown)[:10]}.")
+
+    assigned = overlaps.groupby('source_id')['overlap_area_m2'].sum().reindex(ledger_ids, fill_value=0.0).to_numpy()
+    residual = ledger['source_area_m2'].to_numpy() - assigned - ledger['outside_grid_area_m2'].to_numpy()
+    tolerance = conservation_atol_m2 + conservation_rtol * ledger['source_area_m2'].to_numpy()
+    excess = np.abs(residual) - tolerance
+    if (excess > 0).any():
+        worst = int(np.argmax(excess))
+        raise ValueError(f"area is not conserved for {int((excess > 0).sum())} source ids. Worst: id {ledger_ids[worst]}, "
+                         f"residual {residual[worst]:.6g} m2 against tolerance {tolerance[worst]:.6g} m2.")
+
+    target_total = overlaps.groupby(['target_row', 'target_col'])['overlap_area_m2'].sum()
+    target_tolerance = conservation_atol_m2 + conservation_rtol * target_cell_area_m2
+    over = target_total - target_cell_area_m2
+    if (over > target_tolerance).any():
+        raise ValueError(f"overlaps exceed the target cell area {target_cell_area_m2:.6g} m2 in {int((over > target_tolerance).sum())} cells. "
+                         f"Worst: cell {over.idxmax()}, excess {over.max():.6g} m2 against tolerance {target_tolerance:.6g} m2.")
+    return assigned, residual, tolerance
+
+
+def _compare_overlap_levels(previous, current, target_cell_area_m2, rtol, sliver_fraction):
+    """Changes between two refinement levels, with the pass/fail count of each quantity under the refinement rule."""
+    (previous_overlaps, previous_ledger), (current_overlaps, current_ledger) = previous, current
+    source_area = current_ledger.set_index('source_id')['source_area_m2']
+    keys = ['source_id', 'target_row', 'target_col']
+    merged = previous_overlaps.merge(current_overlaps, on=keys, how='outer', suffixes=('_previous', '_current')).fillna(
+        {'overlap_area_m2_previous': 0.0, 'overlap_area_m2_current': 0.0})
+    targets = pd.concat([o.groupby(['target_row', 'target_col'])['overlap_area_m2'].sum() for o in (previous_overlaps, current_overlaps)],
+                        axis=1, keys=['previous', 'current']).fillna(0.0)
+
+    result = {}
+    def compare(name, previous_values, current_values, reference_area):
+        change = np.abs(np.asarray(current_values) - np.asarray(previous_values))
+        fail = change > np.maximum(rtol * np.abs(np.asarray(current_values)), sliver_fraction * np.asarray(reference_area))
+        result[f'{name}_max_change_m2'] = float(change.max()) if change.size else 0.0
+        result[f'{name}_n_fail'] = int(fail.sum())
+        return change
+
+    overlap_change = compare('overlap', merged['overlap_area_m2_previous'], merged['overlap_area_m2_current'],
+                             source_area.reindex(merged['source_id']).to_numpy())
+    compare('source_area', previous_ledger['source_area_m2'], current_ledger['source_area_m2'], current_ledger['source_area_m2'])
+    compare('outside', previous_ledger['outside_grid_area_m2'], current_ledger['outside_grid_area_m2'], current_ledger['source_area_m2'])
+    compare('target_total', targets['previous'], targets['current'], np.full(len(targets), target_cell_area_m2))
+    redistribution = (pd.Series(overlap_change).groupby(merged['source_id'].to_numpy()).sum()
+                      .reindex(source_area.index, fill_value=0.0) / source_area).to_numpy()
+    result['redistribution_max'] = float(redistribution.max()) if redistribution.size else 0.0
+    result['redistribution_n_fail'] = int((redistribution > rtol).sum())
+    result['passed'] = all(result[f'{name}_n_fail'] == 0 for name in ('overlap', 'source_area', 'outside', 'target_total', 'redistribution'))
+    return result
