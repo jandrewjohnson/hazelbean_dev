@@ -138,7 +138,10 @@ def test_make_path_pog_expand_to_global_extent_false_makes_a_subpog(half_empty_p
     ds.SetGeoTransform([box[0], 0.25, 0.0, box[3], 0.0, -0.25])
     ds.SetProjection(gdal.Open(half_empty_pog).GetProjection())
     ds.GetRasterBand(1).Fill(7); ds.GetRasterBand(1).SetNoDataValue(255); ds = None
-    assert not hb.is_path_subpog(regional), 'the unsnapped clip is not aligned'
+    rgt = hb.get_geotransform_path(regional); rshape = hb.get_shape_from_dataset_path(regional)
+    regional_bb = [rgt[0], rgt[3] + rshape[0] * rgt[5], rgt[0] + rshape[1] * rgt[1], rgt[3]]
+    assert regional_bb == pytest.approx(box), 'the file on disk has the intended bounds'
+    assert all(abs(edge / 0.25 - round(edge / 0.25)) > 0.1 for edge in regional_bb), 'every edge lies off the 0.25 degree grid'
 
     sub = str(tmp_path / 'regional_sub.tif')
     hb.make_path_pog(regional, sub, expand_to_global_extent=False)
