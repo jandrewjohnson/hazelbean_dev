@@ -825,7 +825,7 @@ def _regenerate_overviews_in_cascade(ds, method, callback=None):
         if 'palette index raster bands without a palette' not in message:
             print(f"{'Warning' if err_class == gdal.CE_Warning else 'ERROR'} {err_no}: {message}", file=sys.stderr)
 
-    with gdal.config_option('GDAL_NUM_THREADS', 'ALL_CPUS'):  # GDAL computes overviews on every core only when told
+    with gdal.config_option('GDAL_NUM_THREADS', gdal.GetConfigOption('GDAL_NUM_THREADS', 'ALL_CPUS')):  # GDAL computes overviews on every core only when told
         for i in range(1, ds.RasterCount + 1):
             band = ds.GetRasterBand(i)
             source = band
@@ -865,7 +865,7 @@ def _copy_to_cog(current_path, output_raster_path, overview_levels, compression,
         f"BIGTIFF=YES",
         f"OVERVIEW_COMPRESS={compression}",
         "OVERVIEWS=FORCE_USE_EXISTING" if overview_levels else "OVERVIEWS=NONE",
-        "NUM_THREADS=ALL_CPUS",  # compression on every core
+        "NUM_THREADS=" + gdal.GetConfigOption("GDAL_NUM_THREADS", "ALL_CPUS"),  # respect the caller's CPU allocation
     ]
 
     cog_driver = gdal.GetDriverByName('COG')
@@ -1233,7 +1233,7 @@ def write_pog_from_pog_tileset(tileset_vrt_path, output_path, color_table=None, 
         hb.create_directories(intermediate_dir)
     current_path = hb.temp('.tif', os.path.splitext(os.path.basename(output_path))[0] + '_translate', remove_intermediate_files, folder=intermediate_dir, tag_along_file_extensions=['.aux.xml'])
 
-    with gdal.config_option('GDAL_NUM_THREADS', 'ALL_CPUS'):  # threaded DEFLATE decoding of the tiles and encoding of the GeoTIFF
+    with gdal.config_option('GDAL_NUM_THREADS', gdal.GetConfigOption('GDAL_NUM_THREADS', 'ALL_CPUS')):  # threaded DEFLATE decoding of the tiles and encoding of the GeoTIFF
         if verbose:
             hb.log(f'Reading the {len(tile_paths)} tiles of {tileset_vrt_path} into {current_path}.')
         gdal.Translate(current_path, tileset_vrt_path, outputType=output_data_type, creationOptions=hb.globals.PRECOG_GTIFF_CREATION_OPTIONS_LIST,

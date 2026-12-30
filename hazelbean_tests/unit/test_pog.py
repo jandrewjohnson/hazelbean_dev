@@ -182,3 +182,19 @@ class TestPOGCompliance(unittest.TestCase):
 if __name__ == "__main__":
     unittest.main()
 
+
+
+def test_cog_copy_honors_requested_thread_limit(monkeypatch):
+    """The COG creation option must not override a bounded caller's thread limit."""
+    from types import SimpleNamespace
+    import hazelbean.pog as pog
+    captured = {}
+    def copy(output, source, **kwargs):
+        captured.update(kwargs)
+        return object()
+    monkeypatch.setattr(pog.gdal, 'OpenEx', lambda *args: object())
+    monkeypatch.setattr(pog.gdal, 'GetDriverByName', lambda name: SimpleNamespace(CreateCopy=copy))
+    with pog.gdal.config_option('GDAL_NUM_THREADS', '1'):
+        pog._copy_to_cog('source.tif', 'output.tif', [2], 'DEFLATE', 512)
+    assert 'NUM_THREADS=1' in captured['options']
+    assert 'NUM_THREADS=ALL_CPUS' not in captured['options']

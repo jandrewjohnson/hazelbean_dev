@@ -39,7 +39,7 @@ DEFAULT_GTIFF_CREATION_TUPLE_OPTIONS_HB = (
 # Define creation options for COG
 PRECOG_GTIFF_CREATION_OPTIONS_LIST = [
     "COMPRESS=DEFLATE",
-    "NUM_THREADS=ALL_CPUS",  # DEFLATE on every core: compression is most of a write, and GDAL runs it single-threaded unless told
+    "NUM_THREADS=" + os.environ.get("GDAL_NUM_THREADS", "ALL_CPUS"),  # honor the caller's CPU allocation
     "BLOCKXSIZE=512",  
     "BLOCKYSIZE=512",  
     "BIGTIFF=YES", 
@@ -47,7 +47,7 @@ PRECOG_GTIFF_CREATION_OPTIONS_LIST = [
 ]
 COG_CREATION_OPTIONS_LIST = [
     'COMPRESS=DEFLATE',
-    'NUM_THREADS=ALL_CPUS',
+    'NUM_THREADS=' + os.environ.get('GDAL_NUM_THREADS', 'ALL_CPUS'),
     'BLOCKSIZE=512',
     'BIGTIFF=YES',
     # 'TILED=YES', # TILED is actually not a valid cog driver creation option because it requries it. however, you  need to have the precog option specify it.
